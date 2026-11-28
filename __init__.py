@@ -47,6 +47,57 @@ REGION_TOP_RIGHT = None     # 运行时根据屏幕尺寸动态计算
 REGION_FULL = None
 # 直播间关闭按钮模板图是否存在（启动时检查一次）
 HAS_LIVE_ROOM_TEMPLATE = False
+# 本轮是否亲眼读到过广告倒计时文案（用于超时后判断"广告还在播"而非"没有广告"）
+AD_SEEN = False
+
+# ============== 机型适配（区域基准） ==============
+# 作者的原始实测基准：1284 x 2778（iPhone 13 Pro Max, 428x926pt @3x）
+REF_W, REF_H = 1284, 2778
+# 已知机型 → (宽px, 高px, 名称)
+KNOWN_DEVICES = {
+    (1206, 2622): "iPhone 17",
+    (1179, 2556): "iPhone 15 / 15 Pro / 16 Pro",
+    (1290, 2796): "iPhone 15 Pro Max / 16 Pro Max",
+    (1284, 2778): "iPhone 13 Pro Max",
+    (1170, 2532): "iPhone 13 / 14",
+}
+DEVICE_NAME = "未知机型"
+# 校准后的搜索区域（百分比，基于屏幕宽高），init_regions() 里换算成像素
+CALIB_RECTS = {
+    # 名称:            (x1%, y1%, x2%, y2%)
+    "跳过按钮":        (0.76, 0.050, 0.99, 0.115),
+    "免字按钮":        (0.62, 0.035, 0.95, 0.130),
+    "立即解锁弹窗":    (0.029, 0.520, 0.981, 0.982),
+    "领取成功(右上角)": (0.50, 0.025, 1.00, 0.160),
+    "领取奖励(弹窗)":   (0.13, 0.250, 0.87, 0.700),
+    "续费弹窗(元开通)": (0.044, 0.877, 0.953, 0.963),
+}
+
+
+def detect_device(w: int, h: int) -> str:
+    """按屏幕分辨率识别机型，用于日志与校准提示"""
+    name = KNOWN_DEVICES.get((w, h))
+    if name:
+        return name
+    # 允许横竖差异
+    name = KNOWN_DEVICES.get((h, w))
+    if name:
+        return name + "（横屏）"
+    return f"未知机型 {w}x{h}"
+
+
+def calib_rect(name: str, w: int, h: int) -> list:
+    """按校准表返回像素区域 [x1, y1, x2, y2]"""
+    x1, y1, x2, y2 = CALIB_RECTS[name]
+    return [int(w * x1), int(h * y1), int(w * x2), int(h * y2)]
+
+
+def log_calibration(w: int, h: int):
+    """启动时打印机型与关键区域像素坐标，方便真机对照"""
+    log(f"机型识别: {DEVICE_NAME}  分辨率 {w}x{h}（作者基准 {REF_W}x{REF_H}）")
+    for name in CALIB_RECTS:
+        r = calib_rect(name, w, h)
+        log(f"  区域[{name}] = {r}  (宽{r[2]-r[0]} 高{r[3]-r[1]})")
 
 
 # ============== 工具函数 ==============
@@ -54,7 +105,7 @@ HAS_LIVE_ROOM_TEMPLATE = False
 def log(msg: str):
     """统一日志打印"""
     ts = time.strftime("%H:%M:%S", time.localtime())
-    print(f"[{ts}] {msg}")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def safe_click(x: int, y: int, desc: str = ""):
@@ -83,12 +134,15 @@ def click_center():
 
 def init_regions():
     """根据屏幕尺寸初始化搜索区域，并检查资源文件"""
-    global REGION_TOP_RIGHT, REGION_FULL, HAS_LIVE_ROOM_TEMPLATE
+    global REGION_TOP_RIGHT, REGION_FULL, HAS_LIVE_ROOM_TEMPLATE, DEVICE_NAME
     w, h = screen_size() or (1080, 1920)
+    DEVICE_NAME = detect_device(w, h)
     log(f"屏幕尺寸: {w} x {h}")
     # 右上角区域：x 从 60%~100%，y 从 0%~20%
     REGION_TOP_RIGHT = [int(w * 0.6), 0, w, int(h * 0.2)]
     REGION_FULL = [0, 0, w, h]
+    # 打印机型校准表（iPhone 17 = 1206x2622）
+    log_calibration(w, h)
     # 检查直播间关闭按钮模板图是否存在
     import os as _os
     template_path = R.img("img_zhibojian-close01.png")
@@ -111,11 +165,31 @@ def launch_app() -> bool:
             log("App 启动指令已发送，立即开始监控开屏跳过...")
             return True
         else:
-            log("App 启动失败，尝试找图点击桌面图标...")
-            return try_click_app_icon()
+            log("App 启动指令返回失败，尝试控件/找图兜底...")
+            # 兜底1：桌面控件按名字点（不依赖作者机型截图）
+            try:
+                n = Selector().label(APP_NAME).find()
+                if n:
+                    f = getattr(n, "frame", None)
+                    if f:
+                        cx = f.x + f.width / 2
+                        cy = f.y + f.height / 2
+                        log(f"  控件命中'{APP_NAME}' @ ({cx:.0f},{cy:.0f}) → 点击")
+                        return safe_click(cx, cy, "汽水音乐图标(控件)")
+            except Exception as e:
+                log(f"  控件找图标异常: {e}")
+            # 兜底2：找图
+            if try_click_app_icon():
+                return True
+            # 兜底3：可能 App 已在前台（启动指令对已前台 App 返回失败），直接继续
+            log("  启动兜底均未命中，假定汽水音乐已在前台，继续执行（主循环自适应画面）")
+            return True
     except Exception as e:
         log(f"启动 App 异常: {e}")
-        return try_click_app_icon()
+        if try_click_app_icon():
+            return True
+        log("  假定汽水音乐已在前台，继续执行")
+        return True
 
 
 def try_click_app_icon() -> bool:
@@ -168,8 +242,8 @@ def skip_splash_ad(timeout=5) -> bool:
     log("阶段一B：检测并跳过开屏广告（paddleocr 精准识别中...）")
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
-    # 右上角跳过按钮区域（经实测在 x:80%~97%, y:6%~10% 范围）
-    rect_skip = [int(w * 0.80), int(h * 0.06), int(w * 0.97), int(h * 0.10)]
+    # 右上角跳过按钮区域（校准表，iPhone 17 已按 1206x2622 换算）
+    rect_skip = calib_rect("跳过按钮", w, h)
 
     deadline = time.time() + timeout
     scan_count = 0
@@ -192,6 +266,20 @@ def skip_splash_ad(timeout=5) -> bool:
                         return True
         except Exception as e:
             log(f"  扫描#{scan_count} paddleocr 异常: {e}")
+
+        # paddle 不可用时用配置的引擎兜底
+        if scan_count == 1:
+            for kw in ("跳过", "跳过广告", "跳过 "):
+                try:
+                    r = Ocr.find(kw, rect=rect_skip, mode=OCR_ENGINE)
+                    if r and r.get("center_x", 0) > 0:
+                        log(f"  [扫描#{scan_count} {OCR_ENGINE} 兜底命中] '{r.get('text','')}' "
+                            f"({r.get('center_x',0)},{r.get('center_y',0)})")
+                        action.click(r["center_x"], r["center_y"])
+                        time.sleep(0.2)
+                        return True
+                except Exception:
+                    pass
 
         time.sleep(0.1)
     log(f"  扫描结束（共 {scan_count} 次），未检测到开屏跳过按钮")
@@ -251,11 +339,12 @@ def ocr_find_mid_first(keywords, mode=None):
     return None
 
 
-def paddle_find_first(pattern, rect, log_label=""):
+def paddle_find_first(pattern, rect, log_label="", fallback_words=None):
     """
     用 Ocr.paddleocr 在指定小区域精准识别关键词，返回第一个有效命中结果 dict 或 None。
     比 vision 引擎的 Ocr.find 更快、识别率更高（用户推荐方案）。
     pattern 是正则；rect = [x1, y1, x2, y2]。
+    fallback_words: paddle 不可用/未命中时，改用 OCR_ENGINE（vision）逐个关键词兜底。
     """
     try:
         results = Ocr.paddleocr(rect=rect, pattern=pattern)
@@ -269,7 +358,18 @@ def paddle_find_first(pattern, rect, log_label=""):
                             f"置信度={item.get('confidence',0):.2f} ({cx},{cy})")
                     return item
     except Exception as e:
-        log(f"  paddle_find '{pattern}' 异常: {e}")
+        log(f"  paddle_find '{pattern}' 异常: {e} → 尝试 {OCR_ENGINE} 兜底")
+    # paddleocr 不可用（未装模型/版本不支持）时，用当前引擎兜底
+    for kw in (fallback_words or []):
+        try:
+            r = Ocr.find(kw, rect=rect, mode=OCR_ENGINE)
+            if r:
+                if log_label:
+                    log(f"  [{log_label}] {OCR_ENGINE} 兜底命中 '{kw}' -> '{r.get('text','')}' "
+                        f"({r.get('center_x',0)},{r.get('center_y',0)})")
+                return r
+        except Exception:
+            pass
     return None
 
 
@@ -292,7 +392,7 @@ def close_membership_popup() -> bool:
     w, h = _ss() or (1080, 1920)
     # 用户实测 [56,2435,1223,2676] @ 1284x2778
     # 约为 x:4.4%~95.3%, y:87.7%~96.3%，按屏幕比例动态计算
-    bottom_rect = [int(w * 0.044), int(h * 0.877), int(w * 0.953), int(h * 0.963)]
+    bottom_rect = calib_rect("续费弹窗(元开通)", w, h)
     try:
         results = Ocr.paddleocr(rect=bottom_rect, pattern=r"元开通")
         if results and isinstance(results, list) and len(results) > 0:
@@ -402,9 +502,9 @@ def wait_for_mian_button(timeout=60, allow_mian=True) -> bool:
         log("阶段三：监测进广告入口（仅'立即解锁/领取'弹窗，不再找'免'字）")
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
-    rect_mian = [int(w * 0.65), int(h * 0.04), int(w * 0.92), int(h * 0.12)]
-    rect_unlock = [int(w * 0.029), int(h * 0.52), int(w * 0.981), int(h * 0.982)]
-    rect_pay = [int(w * 0.044), int(h * 0.877), int(w * 0.953), int(h * 0.963)]
+    rect_mian = calib_rect("免字按钮", w, h)
+    rect_unlock = calib_rect("立即解锁弹窗", w, h)
+    rect_pay = calib_rect("续费弹窗(元开通)", w, h)
 
     deadline = time.time() + timeout if timeout > 0 else 0
     check_count = 0
@@ -417,19 +517,16 @@ def wait_for_mian_button(timeout=60, allow_mian=True) -> bool:
         check_count += 1
 
         # ========== 1) 最高优先："立即解锁"/"立即领取"（弹窗进广告按钮） ==========
+        unlock_item = paddle_find_first(
+            r"立即(解锁|领取)", rect_unlock, "进广告弹窗",
+            fallback_words=("立即解锁", "立即领取")
+        )
         unlock_hit = None
-        try:
-            results = Ocr.paddleocr(rect=rect_unlock, pattern=r"立即(解锁|领取)")
-            if results and isinstance(results, list) and len(results) > 0:
-                item = results[0]
-                cx = item.get("center_x", 0)
-                cy = item.get("center_y", 0)
-                if cx > 0 and cy > 0:
-                    unlock_hit = (item, cx, cy)
-        except Exception as e:
-            if time.time() - last_err_log > 5:
-                log(f"  paddleocr 识别异常: {e}")
-                last_err_log = time.time()
+        if unlock_item:
+            cx = unlock_item.get("center_x", 0)
+            cy = unlock_item.get("center_y", 0)
+            if cx > 0 and cy > 0:
+                unlock_hit = (unlock_item, cx, cy)
 
         if unlock_hit is not None:
             item, cx, cy = unlock_hit
@@ -442,19 +539,13 @@ def wait_for_mian_button(timeout=60, allow_mian=True) -> bool:
 
         # ========== 2) 只有 allow_mian=True 时才搜"免"字按钮 ==========
         if allow_mian:
+            mian_item = paddle_find_first(r"免", rect_mian, "'免'字检测", fallback_words=("免",))
             mian_hit = None
-            try:
-                results = Ocr.paddleocr(rect=rect_mian, pattern=r"免")
-                if results and isinstance(results, list) and len(results) > 0:
-                    item = results[0]
-                    cx = item.get("center_x", 0)
-                    cy = item.get("center_y", 0)
-                    if cx > 0 and cy > 0:
-                        mian_hit = (item, cx, cy)
-            except Exception as e:
-                if time.time() - last_err_log > 5:
-                    log(f"  paddleocr 识别异常: {e}")
-                    last_err_log = time.time()
+            if mian_item:
+                cx = mian_item.get("center_x", 0)
+                cy = mian_item.get("center_y", 0)
+                if cx > 0 and cy > 0:
+                    mian_hit = (mian_item, cx, cy)
 
             if mian_hit is not None:
                 item, cx, cy = mian_hit
@@ -483,9 +574,8 @@ def wait_for_mian_button(timeout=60, allow_mian=True) -> bool:
                     time.sleep(REVERIFY_WAIT)
                     verify_hit = None
                     try:
-                        vr = Ocr.paddleocr(rect=rect_mian, pattern=r"免")
-                        if vr and isinstance(vr, list) and len(vr) > 0:
-                            vi = vr[0]
+                        vi = paddle_find_first(r"免", rect_mian, "'免'字复核", fallback_words=("免",))
+                        if vi:
                             vx = vi.get("center_x", 0)
                             vy = vi.get("center_y", 0)
                             if vx > 0 and vy > 0:
@@ -544,7 +634,7 @@ def check_and_click_continue_watching() -> bool:
     # 中间显眼区域（用户实测 [96,706,1184,1889] @ 1284x2778，
     # 约为 x:7.5%~92%, y:25.4%~68%，按屏幕比例动态计算）
     rect_continue = [int(w * 0.07), int(h * 0.25), int(w * 0.93), int(h * 0.68)]
-    item = paddle_find_first(r"继续观看", rect_continue, "继续观看(中间区)")
+    item = paddle_find_first(r"继续观看", rect_continue, "继续观看(中间区)", fallback_words=("继续观看",))
     if item:
         ok = safe_click(item["center_x"], item["center_y"], "继续观看(中间区)")
         if ok:
@@ -563,10 +653,12 @@ def wait_ad_countdown(timeout=30) -> bool:
     轮询优先级：领取成功 > 更多直播(直播间需关闭) > 秒后可领奖励(仅打印日志)
     """
     log("阶段四：等待广告倒计时结束（支持视频广告 & 直播间广告）")
+    global AD_SEEN
+    AD_SEEN = False
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
-    # 右上角"领取成功"区域（视频广告结束 或 直播间关闭后）
-    rect_claim_top = [int(w * 0.55), int(h * 0.03), w, int(h * 0.14)]
+    # 右上角"领取成功"区域（视频广告结束 或 直播间关闭后）— 校准表
+    rect_claim_top = calib_rect("领取成功(右上角)", w, h)
     # 右上角倒计时文案区域（仅打印日志）
     rect_countdown = [int(w * 0.58), int(h * 0.045), int(w * 0.97), int(h * 0.09)]
     # 直播间底部区域（检测是否为直播间广告）
@@ -587,30 +679,42 @@ def wait_ad_countdown(timeout=30) -> bool:
     checks = 0
     is_live_room_logged = False
 
+    rect_top = [0, int(h * 0.04), w, int(h * 0.15)]
+    last_top_text = None
     while time.time() < deadline:
         checks += 1
 
-        # ========== 1) 最高优先：检测"领取成功"是否出现 ==========
-        # （视频广告倒计时结束，或 直播间关闭后 都会出现）
-        hit_claim = paddle_find_first(r"领取成功", rect_claim_top, "倒计时结束标志")
-        if hit_claim:
-            log(f"  检测到'领取成功'出现（轮询 {checks} 次）→ 返回，交给 claim_reward 执行两步点击")
-            return True
+        # ========== 一次 OCR 覆盖顶部全部标志（领取成功/更多直播/关注/倒计时） ==========
+        items = []
+        t_ocr = time.time()
+        try:
+            items = Ocr.paddleocr(rect=rect_top, pattern=r"领取成功|更多直播|关注|秒后可领奖励") or []
+        except Exception as e:
+            log(f"  paddleocr 异常: {e} → vision 兜底")
+        top_text = " | ".join(i.get("text", "") for i in items if isinstance(i, dict))
+        if top_text != last_top_text:
+            log(f"  [顶部OCR {time.time()-t_ocr:.2f}s] {top_text or '(空)'}")
+            last_top_text = top_text
 
-        # ========== 2) 次高优先：检测是否在直播间内（需要关闭） ==========
-        # 先快速判断是否是直播间（首次发现时打印日志）
+        # 1) 最高优先：领取成功（倒计时未结束但提前出现时也立即领取）
+        hit_claim = next((i for i in items if isinstance(i, dict)
+                          and "领取成功" in i.get("text", "") and i.get("center_x", 0) > 0), None)
+        if not hit_claim and not items:
+            hit_claim = paddle_find_first(r"领取成功", rect_claim_top, "倒计时结束标志", fallback_words=("领取成功",))
+        if hit_claim:
+            log(f"  检测到'领取成功'出现（轮询 {checks} 次）→ 坐标直接带给 claim_reward，不再二次识别")
+            return hit_claim
+
+        # 2) 次高优先：直播间标志（需要关闭）
         if not is_live_room_logged:
             live_check = paddle_find_first(r"直播间", rect_live_room, "直播间检测")
             if live_check:
                 log(f"  检测到直播间广告（轮询 {checks} 次）→ 将尝试关闭直播间")
                 is_live_room_logged = True
-
-        # 检测右上角是否有"更多直播"文字（确认在直播间内，需要关闭）
-        more_live_hit = paddle_find_first(r"更多直播", rect_more_live, "直播间识别")
-        # 兜底：未识别到"更多直播"时，检测左上角"关注"按钮确认是否仍为直播间
+        more_live_hit = next((i for i in items if isinstance(i, dict) and "更多直播" in i.get("text", "")), None)
         follow_hit = None
         if not more_live_hit:
-            follow_hit = paddle_find_first(r"关注", rect_follow, "关注按钮(左上角)")
+            follow_hit = next((i for i in items if isinstance(i, dict) and "关注" in i.get("text", "")), None)
 
         if more_live_hit or follow_hit:
             if more_live_hit:
@@ -675,8 +779,9 @@ def wait_ad_countdown(timeout=30) -> bool:
                 log(f"  未找到关闭按钮，本轮跳过")
 
         # ========== 3) 最低优先：倒计时文案 → 仅打印日志 ==========
-        cd_hit = paddle_find_first(r"秒后可领奖励", rect_countdown, "倒计时")
+        cd_hit = next((i for i in items if isinstance(i, dict) and "秒后可领奖励" in i.get("text", "")), None)
         if cd_hit:
+            AD_SEEN = True
             text = cd_hit.get("text", "")
             sec = None
             for ch in text:
@@ -687,7 +792,7 @@ def wait_ad_countdown(timeout=30) -> bool:
                 log(f"  广告倒计时中... {text}")
                 last_sec = sec
 
-        time.sleep(0.8)
+        time.sleep(0.25)
 
     log(f"  等待超时 ({timeout}s)，'领取成功'未出现（本轮可能没有广告可领）")
     return False
@@ -695,7 +800,7 @@ def wait_ad_countdown(timeout=30) -> bool:
 
 # ============== 阶段五：领取奖励 ==============
 
-def claim_reward() -> int:
+def claim_reward(pre_hit=None) -> int:
     """
     领取奖励流程（确定性两步走，用户已捋清，无多余分支）：
 
@@ -712,22 +817,25 @@ def claim_reward() -> int:
     log("阶段五：领取奖励（确定两步：点领取成功 → 点领取奖励 → 进入下一轮广告）")
     from ascript.ios.system import screen_size as _ss  # type: ignore
     w, h = _ss() or (1080, 1920)
-    # 右上角"领取成功"专属区（倒计时结束标志）
-    rect_claim_top = [int(w * 0.55), int(h * 0.03), w, int(h * 0.14)]
-    # "领取奖励"弹窗按钮专属区（用户实测 [175,712,1108,1923]，超出绝不点）
-    rect_reward_btn = [int(w * 0.13), int(h * 0.25), int(w * 0.87), int(h * 0.70)]
+    # 右上角"领取成功"专属区（倒计时结束标志）— 校准表
+    rect_claim_top = calib_rect("领取成功(右上角)", w, h)
+    # "领取奖励"弹窗按钮专属区（用户实测 [175,712,1108,1923]，超出绝不点）— 校准表
+    rect_reward_btn = calib_rect("领取奖励(弹窗)", w, h)
 
     # ========== 第一步：等并点右上角"领取成功" ==========
-    log("  [步骤 1/2] 等待右上角出现'领取成功'...")
-    hit_claim = None
-    deadline1 = time.time() + 20  # 倒计时刚结束，领取成功按钮应该很快出现，20s 足够
-    checks1 = 0
-    while time.time() < deadline1:
-        checks1 += 1
-        hit_claim = paddle_find_first(r"领取成功", rect_claim_top, "领取成功(右上角)")
-        if hit_claim:
-            break
-        time.sleep(0.35)
+    hit_claim = pre_hit if isinstance(pre_hit, dict) and pre_hit.get("center_x", 0) > 0 else None
+    if hit_claim:
+        log("  [步骤 1/2] 复用阶段四已识别的'领取成功'坐标 → 立即点击（省去二次识别）")
+    else:
+        log("  [步骤 1/2] 等待右上角出现'领取成功'...")
+        deadline1 = time.time() + 20  # 倒计时刚结束，领取成功按钮应该很快出现，20s 足够
+        checks1 = 0
+        while time.time() < deadline1:
+            checks1 += 1
+            hit_claim = paddle_find_first(r"领取成功", rect_claim_top, "领取成功(右上角)", fallback_words=("领取成功",))
+            if hit_claim:
+                break
+            time.sleep(0.35)
     if not hit_claim:
         log(f"  [失败] 20s 内未等到右上角'领取成功'（轮询 {checks1} 次），本轮放弃")
         return 0
@@ -744,7 +852,7 @@ def claim_reward() -> int:
     checks2 = 0
     while time.time() < deadline2:
         checks2 += 1
-        hit_reward = paddle_find_first(r"领取奖励", rect_reward_btn, "领取奖励(弹窗)")
+        hit_reward = paddle_find_first(r"领取奖励", rect_reward_btn, "领取奖励(弹窗)", fallback_words=("领取奖励",))
         if hit_reward:
             break
         time.sleep(0.35)
@@ -773,7 +881,7 @@ def run_ad_loop() -> int:
     log("\n" + "#" * 60)
     log("🎯 进入核心广告领取循环（无限循环，按 Ctrl+C 或停止项目即可退出）")
     log("#" * 60)
-    log("   ⚠️  请在 App 上手动进入一个广告（点右上角'免'字或'立即解锁'弹窗），脚本会自动接管后续所有轮次")
+    log("   ℹ️  脚本会自动进入广告：先试'立即解锁/立即领取'弹窗，其次右上角'免'字；进入后自动接管后续所有轮次")
     success_count = 0
     round_idx = 0
     MAX_IDLE_ROUNDS = 10  # 连续 10 轮没领到，自动退出（可能当天额度用完）
@@ -783,8 +891,29 @@ def run_ad_loop() -> int:
         round_idx += 1
         log(f"\n---- 第 {round_idx} 轮广告循环 ----")
 
-        # 步骤 1：等广告倒计时结束（30s 超时）
-        got_ad = wait_ad_countdown(timeout=30)
+        # 步骤 1：等广告倒计时结束（60s 超时，覆盖 37s/45s 等长倒计时广告）
+        got_ad = wait_ad_countdown(timeout=60)
+
+        # 步骤 1B：当前不在广告里 → 主动点进广告入口（免 / 立即解锁 / 立即领取）
+        if not got_ad:
+            if AD_SEEN:
+                # 读到过倒计时 → 广告还在播（超长广告），继续等而不是去找入口
+                log(f"  第 {round_idx} 轮：倒计时超 60s 但广告仍在播放 → 继续等待倒计时结束")
+                got_ad = wait_ad_countdown(timeout=45)
+            else:
+                log(f"  第 {round_idx} 轮：未检测到广告画面 → 自动寻找广告入口")
+                # 屏幕可能刚解锁/ App 被切走：每轮空闲重试一次启动指令
+                try:
+                    if app_start(bundle_id=APP_BUNDLE_ID):
+                        log("  已重发启动指令（屏幕可能刚解锁）")
+                        time.sleep(1.5)
+                except Exception:
+                    pass
+                entered = wait_for_mian_button(timeout=25, allow_mian=(round_idx <= 2))
+                if entered:
+                    log("  已自动点进广告 → 继续等待本轮倒计时结束")
+                    got_ad = wait_ad_countdown(timeout=45)
+
         if not got_ad:
             idle_count += 1
             log(f"  第 {round_idx} 轮：等超时，未检测到广告倒计时结束（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮无广告）")
@@ -795,7 +924,7 @@ def run_ad_loop() -> int:
             continue
 
         # 步骤 2：两步领取（点领取成功 → 点领取奖励 → 自动进下一轮广告）
-        claim_res = claim_reward()
+        claim_res = claim_reward(got_ad if isinstance(got_ad, dict) else None)
         if claim_res == 1:
             success_count += 1
             idle_count = 0
@@ -827,7 +956,9 @@ def main():
             return
         # 3. 跳开屏广告
         skip_splash_ad(timeout=5)
-        # 4. 核心循环（用户手动进广告后自动接管）
+        # 3B. 关闭续费会员等弹窗（原来定义了却没调用）
+        dismiss_popups(max_rounds=3)
+        # 4. 核心循环（自动进入广告并接管后续轮次）
         total = run_ad_loop()
         # 5. 结束
         log("=" * 60)

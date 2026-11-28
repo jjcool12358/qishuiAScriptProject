@@ -2,6 +2,10 @@
 
 基于 AScript 框架的 iOS 端自动化脚本，用于自动观看汽水音乐广告以获取免费听歌时长。
 
+> **本仓库为 [wei6718189/qishuiAScriptProject](https://github.com/wei6718189/qishuiAScriptProject) 的 fork（jjcool12358 维护）。**
+> 修复了长倒计时广告卡 20 多秒才点击、识别引擎冲突、启动失败即退出等问题，并新增 iPhone 17 校准与秒点领取。
+> 修改清单、校准表与使用提示见 [CHANGES.md](CHANGES.md)。自动化领取可能违反 App 用户协议，存在账号风控风险，建议小号试用、后果自负。
+
 ## 功能特性
 
 - 自动启动汽水音乐 App
